@@ -1,0 +1,15 @@
+# Python
+.venv*/
+__pycache__/
+*.pyc
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Exported watering data
+watering_*.csv
+
+# macOS
+.DS_Store
