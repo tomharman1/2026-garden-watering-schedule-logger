@@ -1,0 +1,3 @@
+certifi==2026.11.20
+pydrawise==2026.11.0
+requests==2.34.2

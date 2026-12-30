@@ -1,0 +1,36 @@
+name: Collect watering history
+
+on:
+  schedule:
+    # 19:17 UTC: 11:17 AM PST / 12:17 PM PDT, after the early-morning cycles.
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Days of history to fetch
+        default: "30"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collect
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python collector.py --days "$DAYS"
+        env:
+          DAYS: ${{ inputs.days || '30' }}
+          HYDRAWISE_USER: ${{ secrets.HYDRAWISE_USER }}
+          HYDRAWISE_PASSWORD: ${{ secrets.HYDRAWISE_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
