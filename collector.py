@@ -3,8 +3,9 @@
 Run:  python collector.py [--days 30]
 
 Needs HYDRAWISE_USER, HYDRAWISE_PASSWORD, SUPABASE_URL and SUPABASE_SECRET_KEY
-in the environment. Runs already saved are left untouched. It only reads from
-Hydrawise; it never starts, stops or suspends anything.
+in the environment. Saved runs keep their GPM; only their meter reading and
+status are refreshed. It also records zone and schedule settings when they change.
+It only reads from Hydrawise; it never starts, stops or suspends anything.
 """
 import argparse
 import asyncio
@@ -21,9 +22,22 @@ from pydrawise import Auth
 ENV_VARS = ["HYDRAWISE_USER", "HYDRAWISE_PASSWORD", "SUPABASE_URL", "SUPABASE_SECRET_KEY"]
 BATCH_SIZE = 500
 
-# Runs are never updated once saved, so leave very recent ones for the next
-# collection in case Hydrawise is still filling in their details.
+# Leave very recent runs for the next collection, in case Hydrawise is still
+# filling in their details.
 SETTLE_TIME = timedelta(hours=1)
+
+GALLONS_PER_LITRE = 0.264172
+
+
+class RawHydrawise(ReadOnlyHydrawise):
+    """Keeps the last response as Hydrawise sent it. pydrawise replaces missing
+    values with defaults, which would turn "no meter reading" into 0 gallons."""
+
+    raw: dict
+
+    async def _query(self, *args, **kwargs):
+        self.raw = await super()._query(*args, **kwargs)
+        return self.raw
 
 
 class Supabase:
@@ -84,55 +98,96 @@ def gpm_at(entries: list[tuple[datetime, float | None]], when: datetime) -> floa
     return gpm
 
 
-async def fetch(user: str, password: str, days: int):
-    """Returns [(controller, finished runs)] from Hydrawise."""
-    client = ReadOnlyHydrawise(Auth(user, password))
+def metered_gallons(usage: dict | None) -> float | None:
+    """Converts a run's reported water usage to gallons, or None if there is none."""
+    if not usage or usage.get("value") is None:
+        return None
+    unit = (usage.get("unit") or "").strip().lower()
+    if unit.startswith("gal"):
+        return round(usage["value"], 2)
+    if unit in ("l", "liter", "liters", "litre", "litres"):
+        return round(usage["value"] * GALLONS_PER_LITRE, 2)
+    # Keep collecting: the run matters more, and a later collection can add this.
+    print(f"WARNING  ignored a meter reading with an unknown unit: {unit!r}")
+    return None
+
+
+async def fetch(user: str, password: str, days: int) -> list[dict]:
+    """Returns each controller with its finished runs, meter readings and settings."""
+    client = RawHydrawise(Auth(user, password))
     # Sensors are skipped because one returns a null status, which fails to parse.
     controllers = await client.get_controllers(fetch_sensors=False)
     if not controllers:
         raise RuntimeError("Signed in to Hydrawise, but no controllers found.")
+    raw_controllers = {c["id"]: c for c in client.raw["me"]["controllers"]}
+
     end = datetime.now()
     result = []
     for controller in controllers:
         report = await client.get_watering_report(controller, end - timedelta(days=days), end)
-        runs = [e.run_event for e in report if e.run_event.reported_end_time <= end - SETTLE_TIME]
-        result.append((controller, runs))
+        raw_runs = [e["runEvent"] for e in client.raw["controller"]["reports"]["watering"]]
+        raw = raw_controllers[controller.id]
+        result.append({
+            "controller": controller,
+            "runs": [e.run_event for e in report if e.run_event.reported_end_time <= end - SETTLE_TIME],
+            "metered": {r["id"]: metered_gallons(r.get("reportedWaterUsage")) for r in raw_runs if r},
+            "start_times": raw.get("permittedProgramStartTimes"),
+            "zone_settings": {z["id"]: z["wateringSettings"] for z in raw.get("zones") or []},
+        })
     return result
 
 
-def save(db: Supabase, fetched, now: datetime) -> None:
+def record_changes(db: Supabase, table: str, key: str, column: str, values: dict, now: datetime):
+    """Adds a history row for each value that differs from the last one saved.
+    Returns ({id: [(effective_from, value), ...] oldest first}, number added)."""
+    history: dict[int, list] = {}
+    # Newest first, so the latest entries always fit within the API's row limit.
+    for row in reversed(db.select(table, select="*", order="effective_from.desc")):
+        history.setdefault(row[key], []).append(
+            (datetime.fromisoformat(row["effective_from"]), row[column])
+        )
+    changes = []
+    for id_, value in values.items():
+        entries = history.setdefault(id_, [])
+        if not entries or entries[-1][1] != value:
+            entries.append((now, value))
+            changes.append({key: id_, "effective_from": now.isoformat(), column: value})
+    db.upsert(table, changes, key=f"{key},effective_from", overwrite=False)
+    return history, len(changes)
+
+
+def save(db: Supabase, fetched: list[dict], now: datetime) -> None:
     current, removed, all_runs = {}, {}, []
-    for controller, runs in fetched:
+    metered, zone_settings, controller_settings = {}, {}, {}
+    for item in fetched:
+        controller = item["controller"]
         for zone in controller.zones:
             current[zone.id] = zone_row(controller, zone, now)
-        for run in runs:
+        for run in item["runs"]:
             if not run.id:
                 raise RuntimeError("Hydrawise returned a run without an ID.")
             if run.zone.id not in current:  # deleted from the controller since
                 removed[run.zone.id] = zone_row(controller, run.zone, now)
-        all_runs += runs
+        all_runs += item["runs"]
+        metered |= item["metered"]
+        zone_settings |= item["zone_settings"]
+        controller_settings[controller.id] = {"permittedProgramStartTimes": item["start_times"]}
 
+    # A new controller has no household, so nobody can see it until one is set.
+    controllers = [{"id": i["controller"].id, "name": i["controller"].name} for i in fetched]
+    db.upsert("controllers", controllers, key="id", overwrite=True)
     db.upsert("zones", list(current.values()), key="id", overwrite=True)
     db.upsert("zones", list(removed.values()), key="id", overwrite=False)
 
-    history: dict[int, list] = {}
-    for row in db.select("zone_gpm_history", select="*", order="effective_from.asc"):
-        history.setdefault(row["zone_id"], []).append(
-            (datetime.fromisoformat(row["effective_from"]), row["gpm"])
-        )
-    changes = []
-    for zone in [*current.values(), *removed.values()]:
-        entries = history.setdefault(zone["id"], [])
-        # A removed zone's name can't change any more, so record it only once.
-        if entries and zone["id"] in removed:
-            continue
-        gpm = parse_gpm(zone["name"])
-        if not entries or entries[-1][1] != gpm:
-            entries.append((now, gpm))
-            changes.append({"zone_id": zone["id"], "effective_from": now.isoformat(), "gpm": gpm})
+    gpms = {id_: parse_gpm(zone["name"]) for id_, zone in (current | removed).items()}
+    for id_, gpm in gpms.items():
         if gpm is None:
-            print(f"WARNING  no clear GPM in zone name: {zone['name']}")
-    db.upsert("zone_gpm_history", changes, key="zone_id,effective_from", overwrite=False)
+            print(f"WARNING  no clear GPM in zone name: {(current | removed)[id_]['name']}")
+    gpm_history, gpm_changes = record_changes(db, "zone_gpm_history", "zone_id", "gpm", gpms, now)
+    _, zone_changes = record_changes(
+        db, "zone_settings_history", "zone_id", "settings", zone_settings, now)
+    _, controller_changes = record_changes(
+        db, "controller_settings_history", "controller_id", "settings", controller_settings, now)
 
     rows = {}
     for run in all_runs:
@@ -144,12 +199,24 @@ def save(db: Supabase, fetched, now: datetime) -> None:
             "ended_at": utc(run.reported_end_time).isoformat(),
             "duration_seconds": round(run.reported_duration.total_seconds()),
             "status": run.reported_status.label,
-            "gpm": gpm_at(history[run.zone.id], started),
+            "gpm": gpm_at(gpm_history[run.zone.id], started),
+            "metered_gallons": metered.get(run.id),
         }
     added = db.upsert("runs", list(rows.values()), key="id", overwrite=False)
 
-    print(f"OK  {len(current)} zones, {len(changes)} GPM changes")
+    # Meter readings can arrive after the run, so refresh them on saved runs.
+    # GPM is left out, which keeps the value saved with the run.
+    with_reading = [
+        {k: v for k, v in row.items() if k != "gpm"}
+        for row in rows.values() if row["metered_gallons"] is not None
+    ]
+    db.upsert("runs", with_reading, key="id", overwrite=True)
+
+    print(f"OK  {len(current)} zones, {gpm_changes} GPM changes")
+    print(f"OK  {zone_changes} zone and {controller_changes} controller settings changes")
     print(f"OK  {len(rows)} runs fetched, {added} new")
+    nonzero = sum(1 for row in with_reading if row["metered_gallons"])
+    print(f"OK  {len(with_reading)} runs with a meter reading, {nonzero} above zero")
     if rows:
         print(f"    Earliest run fetched: {min(r['started_at'] for r in rows.values())}")
 
